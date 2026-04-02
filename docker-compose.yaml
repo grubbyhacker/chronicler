@@ -1,0 +1,51 @@
+services:
+  chronicler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: chronicler:latest
+    command: ["python", "main.py"]
+    init: true
+    environment:
+      OUTPUT_DIR: /app/output
+      DEBUG_DIR: /app/debug
+      CONFIG_DIR: /app/config
+      LOGS_DIR: /app/logs
+      GEMINI_API_KEY_FILE: /run/secrets/gemini_api_key
+      BACKLOG_DEPTH: ${BACKLOG_DEPTH:-5}
+      GEMINI_MODEL: ${GEMINI_MODEL:-models/gemini-2.5-flash}
+      GEMINI_CONCURRENCY: ${GEMINI_CONCURRENCY:-2}
+      GEMINI_TEMPERATURE: ${GEMINI_TEMPERATURE:-0.1}
+      TRANSCRIPT_LANGUAGES: ${TRANSCRIPT_LANGUAGES:-en,en-US,en-GB}
+      YOUTUBE_SOURCE_URL: ${YOUTUBE_SOURCE_URL:-}
+    volumes:
+      - ./output:/app/output
+      - ./debug:/app/debug
+      - ./config:/app/config
+      - ./logs:/app/logs
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    secrets:
+      - gemini_api_key
+    networks:
+      - chronicler_net
+    restart: "no"
+
+networks:
+  chronicler_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
+
+secrets:
+  gemini_api_key:
+    file: ${HOME}/.secrets/gemini_api_key.txt
