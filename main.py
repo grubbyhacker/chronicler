@@ -191,7 +191,6 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="One-shot YouTube transcript ETL agent.")
     parser.add_argument(
         "--source-url",
-        default=os.getenv("YOUTUBE_SOURCE_URL"),
         help="One-off YouTube channel URL to inspect without using sources.json.",
     )
     parser.add_argument(
