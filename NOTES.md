@@ -10,9 +10,11 @@
   - [logs](/home/roger/src/sources/logs)
 
 ## Implemented Pipeline
+- Load one or more configured YouTube sources from `sources.json`.
 - Extract recent videos from a YouTube source with `yt-dlp`.
 - Fetch transcript with `youtube-transcript-api`.
-- Save raw transcript to `debug/{video_id}_raw.txt`.
+- Save raw transcript to `debug/{source_id}/{video_id}_raw.txt`.
+- Save normalized transcript to `debug/{source_id}/{video_id}_normalized.txt`.
 - Chunk transcript structurally first, then apply overlap context.
 - Process chunks sequentially with:
   - previous-context handoff
@@ -20,7 +22,8 @@
   - high-fidelity retry on over-compression
 - Aggregate only headings/transitions/key thesis.
 - Build `Key Takeaways` deterministically from chunk `covered_points`.
-- Save final markdown to `output/{video_id}.md`.
+- Save final markdown to `output/{source_id}/{video_id}.md`.
+- Optional `--skip-model` mode skips Gemini and writes a deterministic transcript-based Markdown output for partial pipeline testing.
 
 ## Prompt / Model Notes
 - Active default Gemini model is `models/gemini-2.5-flash`.
@@ -40,12 +43,12 @@
 
 ## Debug Artifacts
 - Successful or partial chunk runs can write:
-  - `debug/{video_id}_raw.txt`
-  - `debug/{video_id}_normalized.txt`
-  - `debug/{video_id}_chunks.json`
-  - `debug/{video_id}_chunk_metrics.json`
-  - `debug/{video_id}_aggregate.json`
-  - `debug/{video_id}_error.json`
+  - `debug/{source_id}/{video_id}_raw.txt`
+  - `debug/{source_id}/{video_id}_normalized.txt`
+  - `debug/{source_id}/{video_id}_chunks.json`
+  - `debug/{source_id}/{video_id}_chunk_metrics.json`
+  - `debug/{source_id}/{video_id}_aggregate.json`
+  - `debug/{source_id}/{video_id}_error.json`
 
 ## Known Issues / Follow-Ups
 - Gemini still tends to compress more than desired, though chunking improved it materially.
