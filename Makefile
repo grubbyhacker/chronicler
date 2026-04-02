@@ -1,8 +1,9 @@
 DOCKER ?= docker
 COMPOSE ?= $(DOCKER) compose
 SERVICE ?= chronicler
+RUN_ARGS ?=
 
-.PHONY: docker-config docker-build docker-run docker-help docker-shell docker-verify docker-clean
+.PHONY: docker-config docker-build docker-run docker-run-no-model docker-help docker-shell docker-verify docker-clean
 
 docker-config:
 	$(COMPOSE) config
@@ -11,7 +12,10 @@ docker-build:
 	$(COMPOSE) build $(SERVICE)
 
 docker-run: docker-build
-	$(COMPOSE) run --rm $(SERVICE)
+	$(COMPOSE) run --rm $(SERVICE) python main.py $(RUN_ARGS)
+
+docker-run-no-model: docker-build
+	$(COMPOSE) run --rm $(SERVICE) python main.py --skip-model $(RUN_ARGS)
 
 docker-help: docker-build
 	$(COMPOSE) run --rm -e YOUTUBE_SOURCE_URL= $(SERVICE) python main.py --help

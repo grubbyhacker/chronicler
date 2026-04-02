@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY main.py /app/main.py
 COPY compare_markdown_sections.py /app/compare_markdown_sections.py
+COPY sources.json /app/sources.json
 
 RUN mkdir -p /app/output /app/debug /app/config /app/logs && \
     chown -R chronicler:chronicler /app
