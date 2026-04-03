@@ -33,6 +33,7 @@ TAIL_CHUNK_MIN_WORDS = 300
 MAX_GEMINI_RETRIES = 3
 DEFAULT_RETRY_DELAY_SECONDS = 20.0
 STATE_FILE_NAME = "state.json"
+SOURCES_FILE_NAME = "sources.json"
 
 FILLER_WORD_PATTERN = re.compile(
     r"\b(?:um+|uh+|er+|ah+|you know|i mean|sort of|kind of)\b",
@@ -138,6 +139,21 @@ class Paths:
     config_dir: Path
     logs_dir: Path
     state_file: Path
+    sources_file: Path
+
+
+@dataclass(slots=True)
+class SourcePaths:
+    output_dir: Path
+    debug_dir: Path
+
+
+@dataclass(slots=True)
+class SourceConfig:
+    id: str
+    url: str
+    enabled: bool
+    backlog_depth: int
 
 
 @dataclass(slots=True)
@@ -167,18 +183,30 @@ class ChunkResult:
     retried: bool
 
 
+class HardQuotaExhaustedError(RuntimeError):
+    """Raised when Gemini reports a non-recoverable quota exhaustion condition."""
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="One-shot YouTube transcript ETL agent.")
     parser.add_argument(
         "--source-url",
-        default=os.getenv("YOUTUBE_SOURCE_URL"),
-        help="YouTube channel, playlist, or feed URL to inspect.",
+        help="One-off YouTube channel URL to inspect without using sources.json.",
+    )
+    parser.add_argument(
+        "--source",
+        help="Run only the configured source with this source ID.",
+    )
+    parser.add_argument(
+        "--all-sources",
+        action="store_true",
+        help="Process all enabled sources from sources.json.",
     )
     parser.add_argument(
         "--backlog-depth",
         type=int,
         default=int(os.getenv("BACKLOG_DEPTH", DEFAULT_BACKLOG_DEPTH)),
-        help="How many recent videos to inspect for processing.",
+        help="Fallback backlog depth for one-off runs or sources missing an explicit value.",
     )
     parser.add_argument(
         "--gemini-model",
@@ -223,6 +251,16 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("LOGS_DIR", "logs"),
         help="Directory for log files.",
     )
+    parser.add_argument(
+        "--sources-file",
+        default=os.getenv("SOURCES_FILE", SOURCES_FILE_NAME),
+        help="Tracked JSON file describing configured YouTube sources.",
+    )
+    parser.add_argument(
+        "--skip-model",
+        action="store_true",
+        help="Run transcript fetch, normalization, chunking, and outputs without calling Gemini.",
+    )
     return parser.parse_args()
 
 
@@ -252,6 +290,7 @@ def build_paths(args: argparse.Namespace) -> Paths:
         config_dir=config_dir,
         logs_dir=logs_dir,
         state_file=config_dir / STATE_FILE_NAME,
+        sources_file=Path(args.sources_file).resolve(),
     )
 
 
@@ -267,26 +306,102 @@ def configure_logging(logs_dir: Path) -> None:
     )
 
 
-def load_state(state_file: Path, backlog_depth: int) -> dict[str, Any]:
+def build_source_paths(paths: Paths, source: SourceConfig) -> SourcePaths:
+    output_dir = paths.output_dir / source.id
+    debug_dir = paths.debug_dir / source.id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    return SourcePaths(output_dir=output_dir, debug_dir=debug_dir)
+
+
+def slugify_source_id(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "adhoc-source"
+
+
+def load_sources(paths: Paths, args: argparse.Namespace) -> list[SourceConfig]:
+    if args.source_url:
+        return [
+            SourceConfig(
+                id=slugify_source_id(args.source or args.source_url),
+                url=args.source_url,
+                enabled=True,
+                backlog_depth=args.backlog_depth,
+            )
+        ]
+
+    if not paths.sources_file.exists():
+        raise FileNotFoundError(f"Missing sources file: {paths.sources_file}")
+
+    payload = json.loads(paths.sources_file.read_text(encoding="utf-8"))
+    raw_sources = payload.get("sources", [])
+    sources: list[SourceConfig] = []
+    seen_ids: set[str] = set()
+
+    for item in raw_sources:
+        source_id = str(item.get("id", "")).strip()
+        source_url = str(item.get("url", "")).strip()
+        if not source_id or not source_url:
+            raise ValueError("Each source entry must include non-empty 'id' and 'url' fields.")
+        if source_id in seen_ids:
+            raise ValueError(f"Duplicate source id in sources file: {source_id}")
+        seen_ids.add(source_id)
+        sources.append(
+            SourceConfig(
+                id=source_id,
+                url=source_url,
+                enabled=bool(item.get("enabled", True)),
+                backlog_depth=int(item.get("backlog_depth", args.backlog_depth)),
+            )
+        )
+
+    if args.source:
+        filtered = [source for source in sources if source.id == args.source]
+        if not filtered:
+            raise ValueError(f"Unknown source id: {args.source}")
+        return filtered
+
+    enabled_sources = [source for source in sources if source.enabled]
+    if args.all_sources:
+        return enabled_sources
+    return enabled_sources
+
+
+def load_state(state_file: Path) -> dict[str, Any]:
     if not state_file.exists():
-        return {
-            "processed_video_ids": [],
-            "last_run": None,
-            "backlog_depth": backlog_depth,
-        }
+        return {"sources": {}}
 
     with state_file.open("r", encoding="utf-8") as handle:
         state = json.load(handle)
 
-    state.setdefault("processed_video_ids", [])
-    state.setdefault("last_run", None)
-    state["backlog_depth"] = backlog_depth
+    if "sources" not in state or not isinstance(state.get("sources"), dict):
+        state = {"sources": {}}
     return state
 
 
 def save_state(state_file: Path, state: dict[str, Any]) -> None:
     with state_file.open("w", encoding="utf-8") as handle:
         json.dump(state, handle, indent=2, sort_keys=True)
+
+
+def get_source_state(state: dict[str, Any], source: SourceConfig) -> dict[str, Any]:
+    sources_state = state.setdefault("sources", {})
+    source_state = sources_state.setdefault(
+        source.id,
+        {
+            "processed_video_ids": [],
+            "last_run": None,
+            "backlog_depth": source.backlog_depth,
+            "source_url": source.url,
+            "enabled": source.enabled,
+        },
+    )
+    source_state.setdefault("processed_video_ids", [])
+    source_state.setdefault("last_run", None)
+    source_state["backlog_depth"] = source.backlog_depth
+    source_state["source_url"] = source.url
+    source_state["enabled"] = source.enabled
+    return source_state
 
 
 def clean_text(text: str) -> str:
@@ -609,6 +724,19 @@ def is_retryable_gemini_error(exc: Exception) -> bool:
     return isinstance(exc, (ResourceExhausted, TooManyRequests)) and not is_hard_quota_exhaustion(exc)
 
 
+def build_no_model_document(video_title: str, normalized_transcript: str) -> str:
+    lines = [
+        f"# {clean_text(video_title)}",
+        "",
+        "> Key Thesis: Not generated because --skip-model was used.",
+        "",
+        "## Normalized Transcript",
+        normalized_transcript,
+        "",
+    ]
+    return "\n".join(lines)
+
+
 async def repair_json_payload(
     model_name: str,
     semaphore: asyncio.Semaphore,
@@ -927,6 +1055,7 @@ async def generate_json(
             if not is_retryable_gemini_error(exc) or attempt == MAX_GEMINI_RETRIES:
                 if is_hard_quota_exhaustion(exc):
                     logging.warning("Gemini quota appears exhausted; failing fast without retry")
+                    raise HardQuotaExhaustedError(str(exc)) from exc
                 raise
             retry_delay = parse_retry_delay_seconds(exc)
             logging.warning(
@@ -1040,90 +1169,128 @@ async def aggregate_document(
 
 
 async def process_video(
+    source: SourceConfig,
     video: dict[str, Any],
-    paths: Paths,
+    source_paths: SourcePaths,
     languages: list[str],
     model_name: str,
-    gemini_semaphore: asyncio.Semaphore,
+    gemini_semaphore: asyncio.Semaphore | None,
+    skip_model: bool,
 ) -> tuple[str, bool]:
     video_id = video["id"]
     title = video["title"]
     channel = video["channel"]
 
-    logging.info("Processing video_id=%s title=%s", video_id, title)
+    logging.info("source_id=%s processing video_id=%s title=%s", source.id, video_id, title)
 
     try:
         transcript = await asyncio.to_thread(fetch_transcript, video_id, languages)
     except (NoTranscriptFound, TranscriptsDisabled) as exc:
-        logging.warning("Transcript unavailable for %s: %s", video_id, exc)
+        logging.warning("source_id=%s transcript unavailable for %s: %s", source.id, video_id, exc)
         return video_id, False
     except Exception as exc:
-        logging.exception("Transcript fetch failed for %s: %s", video_id, exc)
+        logging.exception("source_id=%s transcript fetch failed for %s: %s", source.id, video_id, exc)
         return video_id, False
 
     if not transcript:
-        logging.warning("Transcript empty after sanitization for %s", video_id)
+        logging.warning("source_id=%s transcript empty after sanitization for %s", source.id, video_id)
         return video_id, False
 
-    raw_path = paths.debug_dir / f"{video_id}_raw.txt"
-    normalized_path = paths.debug_dir / f"{video_id}_normalized.txt"
+    normalized_transcript = normalize_transcript_for_reading(transcript)
+    raw_path = source_paths.debug_dir / f"{video_id}_raw.txt"
+    normalized_path = source_paths.debug_dir / f"{video_id}_normalized.txt"
     await asyncio.to_thread(write_text, raw_path, transcript)
-    await asyncio.to_thread(write_text, normalized_path, normalize_transcript_for_reading(transcript))
+    await asyncio.to_thread(write_text, normalized_path, normalized_transcript)
 
     chunks = build_chunks(transcript)
     if not chunks:
-        logging.warning("Chunking produced no content for %s", video_id)
+        logging.warning("source_id=%s chunking produced no content for %s", source.id, video_id)
         return video_id, False
 
     chunk_results: list[ChunkResult] = []
     chunk_debug: list[dict[str, Any]] = []
-    chunks_path = paths.debug_dir / f"{video_id}_chunks.json"
-    metrics_path = paths.debug_dir / f"{video_id}_chunk_metrics.json"
-    aggregate_path = paths.debug_dir / f"{video_id}_aggregate.json"
-    error_path = paths.debug_dir / f"{video_id}_error.json"
+    chunks_path = source_paths.debug_dir / f"{video_id}_chunks.json"
+    metrics_path = source_paths.debug_dir / f"{video_id}_chunk_metrics.json"
+    aggregate_path = source_paths.debug_dir / f"{video_id}_aggregate.json"
+    error_path = source_paths.debug_dir / f"{video_id}_error.json"
 
     await asyncio.to_thread(
         write_json,
         chunks_path,
-        [
+        {
+            "source_id": source.id,
+            "source_url": source.url,
+            "video_id": video_id,
+            "video_title": title,
+            "chunks": [
+                {
+                    "index": chunk.index,
+                    "start_word": chunk.start_word,
+                    "end_word": chunk.end_word,
+                    "overlap_text": chunk.overlap_text,
+                    "raw_overlap_text": chunk.raw_overlap_text,
+                    "normalized_overlap_text": chunk.normalized_overlap_text,
+                    "primary_text": chunk.primary_text,
+                    "raw_primary_text": chunk.raw_primary_text,
+                    "normalized_primary_text": chunk.normalized_primary_text,
+                    "source_units": [
+                        {
+                            "raw_text": unit.raw_text,
+                            "normalized_text": unit.normalized_text,
+                            "refined_text": unit.refined_text,
+                        }
+                        for unit in chunk.source_units
+                    ],
+                }
+                for chunk in chunks
+            ],
+        },
+    )
+
+    for chunk in chunks:
+        chunk_debug.append(
             {
                 "index": chunk.index,
                 "start_word": chunk.start_word,
                 "end_word": chunk.end_word,
-                "overlap_text": chunk.overlap_text,
-                "raw_overlap_text": chunk.raw_overlap_text,
-                "normalized_overlap_text": chunk.normalized_overlap_text,
-                "primary_text": chunk.primary_text,
-                "raw_primary_text": chunk.raw_primary_text,
-                "normalized_primary_text": chunk.normalized_primary_text,
-                "source_units": [
-                    {
-                        "raw_text": unit.raw_text,
-                        "normalized_text": unit.normalized_text,
-                        "refined_text": unit.refined_text,
-                    }
-                    for unit in chunk.source_units
-                ],
+                "overlap_word_count": count_words(chunk.overlap_text),
+                "input_words": count_words(chunk.primary_text),
+                "output_words": count_words(chunk.primary_text),
+                "compression_drop": 0.0,
+                "retried": False,
+                "mode": "skip-model" if skip_model else "gemini",
+                "heading": "",
+                "covered_points": [],
+                "transition_out": "",
             }
-            for chunk in chunks
-        ],
-    )
+        )
 
     try:
-        for chunk in chunks:
-            previous_context = build_previous_context(chunk_results)
-            result = await refine_chunk(
-                model_name=model_name,
-                semaphore=gemini_semaphore,
-                video_title=title,
-                channel_name=channel,
-                chunk=chunk,
-                previous_context=previous_context,
-                is_final_chunk=chunk.index == len(chunks) - 1,
-            )
-            chunk_results.append(result)
-            chunk_debug.append(
-                {
+        if skip_model:
+            aggregate_data = {
+                "source_id": source.id,
+                "source_url": source.url,
+                "video_id": video_id,
+                "mode": "skip-model",
+                "key_thesis": "",
+                "sections": [],
+            }
+            markdown = build_no_model_document(video_title=title, normalized_transcript=normalized_transcript)
+        else:
+            assert gemini_semaphore is not None
+            for chunk_index, chunk in enumerate(chunks):
+                previous_context = build_previous_context(chunk_results)
+                result = await refine_chunk(
+                    model_name=model_name,
+                    semaphore=gemini_semaphore,
+                    video_title=title,
+                    channel_name=channel,
+                    chunk=chunk,
+                    previous_context=previous_context,
+                    is_final_chunk=chunk_index == len(chunks) - 1,
+                )
+                chunk_results.append(result)
+                chunk_debug[chunk_index] = {
                     "index": chunk.index,
                     "start_word": chunk.start_word,
                     "end_word": chunk.end_word,
@@ -1132,50 +1299,174 @@ async def process_video(
                     "output_words": result.output_words,
                     "compression_drop": round(result.compression_drop, 4),
                     "retried": result.retried,
+                    "mode": "gemini",
                     "heading": result.suggested_heading,
                     "covered_points": result.covered_points,
                     "transition_out": result.transition_out,
                 }
-            )
 
-        aggregate_data = await aggregate_document(
-            model_name=model_name,
-            semaphore=gemini_semaphore,
-            video_title=title,
-            channel_name=channel,
-            chunk_results=chunk_results,
-        )
-        markdown = stitch_document(
-            video_title=title,
-            aggregate_data=aggregate_data,
-            chunk_results=chunk_results,
-        )
-    except Exception as exc:
-        await asyncio.to_thread(write_json, metrics_path, chunk_debug)
+            aggregate_data = await aggregate_document(
+                model_name=model_name,
+                semaphore=gemini_semaphore,
+                video_title=title,
+                channel_name=channel,
+                chunk_results=chunk_results,
+            )
+            aggregate_data.update(
+                {
+                    "source_id": source.id,
+                    "source_url": source.url,
+                    "video_id": video_id,
+                    "mode": "gemini",
+                }
+            )
+            markdown = stitch_document(
+                video_title=title,
+                aggregate_data=aggregate_data,
+                chunk_results=chunk_results,
+            )
+    except HardQuotaExhaustedError as exc:
         await asyncio.to_thread(
             write_json,
             error_path,
             {
+                "source_id": source.id,
+                "source_url": source.url,
+                "video_id": video_id,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "retryable_rate_limit": False,
+                "hard_quota_exhaustion": True,
+                "partial_chunk_count": len(chunk_results),
+            },
+        )
+        await asyncio.to_thread(
+            write_json,
+            metrics_path,
+            {
+                "source_id": source.id,
+                "source_url": source.url,
+                "video_id": video_id,
+                "mode": "skip-model" if skip_model else "gemini",
+                "chunks": chunk_debug,
+            },
+        )
+        raise
+    except Exception as exc:
+        await asyncio.to_thread(
+            write_json,
+            metrics_path,
+            {
+                "source_id": source.id,
+                "source_url": source.url,
+                "video_id": video_id,
+                "mode": "skip-model" if skip_model else "gemini",
+                "chunks": chunk_debug,
+            },
+        )
+        await asyncio.to_thread(
+            write_json,
+            error_path,
+            {
+                "source_id": source.id,
+                "source_url": source.url,
                 "video_id": video_id,
                 "error_type": type(exc).__name__,
                 "message": str(exc),
                 "retryable_rate_limit": is_retryable_gemini_error(exc),
+                "hard_quota_exhaustion": is_hard_quota_exhaustion(exc),
                 "partial_chunk_count": len(chunk_debug),
             },
         )
-        logging.exception("Gemini transform failed for %s: %s", video_id, exc)
+        logging.exception("source_id=%s transform failed for %s: %s", source.id, video_id, exc)
         return video_id, False
 
     if not markdown:
-        logging.warning("Gemini returned empty output for %s", video_id)
+        logging.warning("source_id=%s transform returned empty output for %s", source.id, video_id)
         return video_id, False
 
-    output_path = paths.output_dir / f"{video_id}.md"
+    output_path = source_paths.output_dir / f"{video_id}.md"
     await asyncio.to_thread(write_text, output_path, markdown)
-    await asyncio.to_thread(write_json, metrics_path, chunk_debug)
+    await asyncio.to_thread(
+        write_json,
+        metrics_path,
+        {
+            "source_id": source.id,
+            "source_url": source.url,
+            "video_id": video_id,
+            "mode": "skip-model" if skip_model else "gemini",
+            "chunks": chunk_debug,
+        },
+    )
     await asyncio.to_thread(write_json, aggregate_path, aggregate_data)
-    logging.info("Wrote output for %s to %s", video_id, output_path)
+    logging.info("source_id=%s wrote output for %s to %s", source.id, video_id, output_path)
     return video_id, True
+
+
+async def process_source(
+    source: SourceConfig,
+    paths: Paths,
+    languages: list[str],
+    model_name: str,
+    gemini_semaphore: asyncio.Semaphore | None,
+    state: dict[str, Any],
+    skip_model: bool,
+) -> tuple[str, bool]:
+    source_paths = build_source_paths(paths, source)
+    source_state = get_source_state(state, source)
+    processed_video_ids = set(source_state.get("processed_video_ids", []))
+
+    try:
+        recent_videos = await asyncio.to_thread(fetch_recent_videos, source.url, source.backlog_depth)
+    except Exception as exc:
+        logging.exception("source_id=%s failed to fetch source metadata: %s", source.id, exc)
+        source_state["last_run"] = utc_now_iso()
+        save_state(paths.state_file, state)
+        return source.id, False
+
+    pending_videos = [video for video in recent_videos if video["id"] not in processed_video_ids]
+    logging.info(
+        "source_id=%s found %s recent videos, %s pending after state filter",
+        source.id,
+        len(recent_videos),
+        len(pending_videos),
+    )
+
+    if not pending_videos:
+        source_state["last_run"] = utc_now_iso()
+        save_state(paths.state_file, state)
+        logging.info("source_id=%s no new videos to process", source.id)
+        return source.id, True
+
+    tasks = [
+        process_video(
+            source=source,
+            video=video,
+            source_paths=source_paths,
+            languages=languages,
+            model_name=model_name,
+            gemini_semaphore=gemini_semaphore,
+            skip_model=skip_model,
+        )
+        for video in pending_videos
+    ]
+    results = await asyncio.gather(*tasks)
+
+    successful_video_ids = [video_id for video_id, ok in results if ok]
+    if successful_video_ids:
+        updated = list(dict.fromkeys([*successful_video_ids, *source_state.get("processed_video_ids", [])]))
+        source_state["processed_video_ids"] = updated
+
+    source_state["last_run"] = utc_now_iso()
+    save_state(paths.state_file, state)
+
+    failures = [video_id for video_id, ok in results if not ok]
+    if failures:
+        logging.warning("source_id=%s completed with failures for: %s", source.id, ", ".join(failures))
+        return source.id, False
+
+    logging.info("source_id=%s completed successfully for %s videos", source.id, len(successful_video_ids))
+    return source.id, True
 
 
 async def async_main() -> int:
@@ -1184,73 +1475,57 @@ async def async_main() -> int:
     paths = build_paths(args)
     configure_logging(paths.logs_dir)
 
-    if not args.source_url:
-        logging.error("Missing source URL. Set --source-url or YOUTUBE_SOURCE_URL.")
-        return 2
-
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        secret_path = os.getenv("GEMINI_API_KEY_FILE", DEFAULT_GEMINI_API_KEY_SECRET_PATH).strip()
-        api_key = load_secret_from_file(secret_path)
-    if not api_key:
-        logging.error(
-            "Missing Gemini API key. Set GEMINI_API_KEY or mount a secret via GEMINI_API_KEY_FILE."
-        )
-        return 2
-
-    genai.configure(api_key=api_key)
     transcript_languages = normalize_languages(args.transcript_languages)
-
-    state = load_state(paths.state_file, args.backlog_depth)
-    processed_video_ids = set(state.get("processed_video_ids", []))
-
     try:
-        recent_videos = await asyncio.to_thread(fetch_recent_videos, args.source_url, args.backlog_depth)
+        sources = load_sources(paths, args)
     except Exception as exc:
-        logging.exception("Failed to fetch source metadata: %s", exc)
+        logging.exception("Failed to load source configuration: %s", exc)
+        return 2
+
+    if not sources:
+        logging.error("No enabled sources configured.")
+        return 2
+
+    gemini_semaphore: asyncio.Semaphore | None = None
+    if not args.skip_model:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            secret_path = os.getenv("GEMINI_API_KEY_FILE", DEFAULT_GEMINI_API_KEY_SECRET_PATH).strip()
+            api_key = load_secret_from_file(secret_path)
+        if not api_key:
+            logging.error(
+                "Missing Gemini API key. Set GEMINI_API_KEY or mount a secret via GEMINI_API_KEY_FILE."
+            )
+            return 2
+        genai.configure(api_key=api_key)
+        gemini_semaphore = asyncio.Semaphore(max(1, args.gemini_concurrency))
+
+    state = load_state(paths.state_file)
+    overall_failures: list[str] = []
+
+    for source in sources:
+        try:
+            _, ok = await process_source(
+                source=source,
+                paths=paths,
+                languages=transcript_languages,
+                model_name=args.gemini_model,
+                gemini_semaphore=gemini_semaphore,
+                state=state,
+                skip_model=args.skip_model,
+            )
+        except HardQuotaExhaustedError:
+            logging.error("Gemini quota exhausted; aborting remaining sources.")
+            save_state(paths.state_file, state)
+            return 1
+        if not ok:
+            overall_failures.append(source.id)
+
+    if overall_failures:
+        logging.warning("Completed with source failures for: %s", ", ".join(overall_failures))
         return 1
 
-    pending_videos = [video for video in recent_videos if video["id"] not in processed_video_ids]
-    logging.info(
-        "Found %s recent videos, %s pending after state filter",
-        len(recent_videos),
-        len(pending_videos),
-    )
-
-    if not pending_videos:
-        state["last_run"] = utc_now_iso()
-        save_state(paths.state_file, state)
-        logging.info("No new videos to process.")
-        return 0
-
-    gemini_semaphore = asyncio.Semaphore(max(1, args.gemini_concurrency))
-    tasks = [
-        process_video(
-            video=video,
-            paths=paths,
-            languages=transcript_languages,
-            model_name=args.gemini_model,
-            gemini_semaphore=gemini_semaphore,
-        )
-        for video in pending_videos
-    ]
-    results = await asyncio.gather(*tasks)
-
-    successful_video_ids = [video_id for video_id, ok in results if ok]
-    if successful_video_ids:
-        updated = list(dict.fromkeys([*successful_video_ids, *state.get("processed_video_ids", [])]))
-        state["processed_video_ids"] = updated
-
-    state["last_run"] = utc_now_iso()
-    state["backlog_depth"] = args.backlog_depth
-    save_state(paths.state_file, state)
-
-    failures = [video_id for video_id, ok in results if not ok]
-    if failures:
-        logging.warning("Completed with failures for: %s", ", ".join(failures))
-        return 1
-
-    logging.info("Completed successfully for %s videos.", len(successful_video_ids))
+    logging.info("Completed successfully for %s sources.", len(sources))
     return 0
 
 
